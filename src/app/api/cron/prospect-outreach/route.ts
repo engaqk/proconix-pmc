@@ -243,6 +243,39 @@ export async function POST(req: Request) {
       return NextResponse.json(outcome, { status: outcome.success ? 200 : 500 });
     }
 
+    if (action === 'sendTest' && body.email) {
+      const smtpPass = process.env.SMTP_PASS;
+      if (!smtpPass) {
+        return NextResponse.json({ error: 'SMTP_PASS not configured' }, { status: 500 });
+      }
+      const host = process.env.SMTP_HOST || 'smtp.hostinger.com';
+      const port = parseInt(process.env.SMTP_PORT || '465');
+      const user = process.env.SMTP_USER || 'info@proconixpmc.com';
+      const transporter = nodemailer.createTransport({
+        host,
+        port,
+        secure: port === 465,
+        auth: { user, pass: smtpPass },
+      });
+      const testProspect: Prospect = {
+        email: body.email,
+        company: body.company || 'Proconix Test Sponsor',
+        sector: 'Real Estate, Hospitality & Industrial Development',
+        region: 'East Africa',
+        source: 'test',
+      };
+      const subject = buildProspectEmailSubject(testProspect);
+      const html = buildProspectEmailHtml(testProspect);
+      await transporter.sendMail({
+        from: `"Talibbhai Khanji | Proconix PMC" <${user}>`,
+        to: body.email,
+        replyTo: user,
+        subject,
+        html,
+      });
+      return NextResponse.json({ success: true, sentTo: body.email, subject });
+    }
+
     const settings = await getOutreachSettings();
     const sentItems = await getSentProspects();
     const sentEmails = new Set(sentItems.map((l: any) => (l.email || '').toLowerCase()));
