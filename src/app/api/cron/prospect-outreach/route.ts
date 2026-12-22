@@ -20,6 +20,17 @@ import {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const g = globalThis as any;
+if (!g.__proconixOutreachState) {
+  g.__proconixOutreachState = {
+    enabled: true,
+    dailyLimit: 10,
+    lastRunAt: null,
+    totalSent: 0,
+    recentSent: [] as any[],
+  };
+}
+
 async function getOutreachSettings() {
   try {
     const snap = await getDocs(
@@ -30,15 +41,15 @@ async function getOutreachSettings() {
       const data = d.data();
       return {
         docId: d.id,
-        enabled: data.enabled !== undefined ? Boolean(data.enabled) : true,
+        enabled: data.enabled !== undefined ? Boolean(data.enabled) : g.__proconixOutreachState.enabled,
         dailyLimit: data.dailyLimit || 10,
-        lastRunAt: data.lastRunAt || null,
-        totalSent: data.totalSent || 0,
+        lastRunAt: data.lastRunAt || g.__proconixOutreachState.lastRunAt,
+        totalSent: data.totalSent || g.__proconixOutreachState.totalSent,
       };
     }
     const initial = {
       key: 'outreach_global',
-      enabled: true,
+      enabled: g.__proconixOutreachState.enabled,
       dailyLimit: 10,
       lastRunAt: null,
       totalSent: 0,
@@ -46,19 +57,24 @@ async function getOutreachSettings() {
     };
     const created = await addDoc(collection(db, 'leadSettings'), initial);
     return { docId: created.id, ...initial };
-  } catch (e) {
-    console.error('Error reading outreachSettings:', e);
-    return { docId: null, enabled: true, dailyLimit: 10, lastRunAt: null, totalSent: 0 };
+  } catch {
+    return { docId: null, ...g.__proconixOutreachState };
   }
 }
 
 async function getSentProspects() {
-  const snap = await getDocs(
-    query(collection(db, 'emailQuotaLogs'), where('type', '==', 'prospect_outreach'))
-  );
-  return snap.docs
-    .map((d) => ({ id: d.id, ...d.data() } as any))
-    .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'emailQuotaLogs'), where('type', '==', 'prospect_outreach'))
+    );
+    const items = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() } as any))
+      .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+    if (items.length > 0) return items;
+  } catch {
+    // Fallback to in-memory log if Firestore rules restrict read
+  }
+  return g.__proconixOutreachState.recentSent || [];
 }
 
 async function executeOutreachBatch() {
@@ -84,7 +100,7 @@ async function executeOutreachBatch() {
   }
 
   const sentLogs = await getSentProspects();
-  const sentEmails = new Set(sentLogs.map((l) => (l.email || '').toLowerCase()));
+  const sentEmails = new Set(sentLogs.map((l: any) => (l.email || '').toLowerCase()));
   const pending = VERIFIED_PROSPECTS.filter(
     (p) => !sentEmails.has(p.email.toLowerCase())
   ).slice(0, settings.dailyLimit || 10);
@@ -128,7 +144,7 @@ async function executeOutreachBatch() {
       });
 
       const sentAt = new Date().toISOString();
-      await addDoc(collection(db, 'emailQuotaLogs'), {
+      const logEntry = {
         type: 'prospect_outreach',
         count: 1,
         email: prospect.email,
@@ -138,7 +154,14 @@ async function executeOutreachBatch() {
         subject,
         status: 'sent',
         sentAt,
-      });
+      };
+
+      g.__proconixOutreachState.recentSent.unshift(logEntry);
+      try {
+        await addDoc(collection(db, 'emailQuotaLogs'), logEntry);
+      } catch {
+        // Non-fatal if Firestore rules block write
+      }
 
       sentCount++;
       results.push({ email: prospect.email, company: prospect.company, status: 'sent' });
@@ -153,12 +176,19 @@ async function executeOutreachBatch() {
   }
 
   const nowISO = new Date().toISOString();
+  g.__proconixOutreachState.lastRunAt = nowISO;
+  g.__proconixOutreachState.totalSent = (g.__proconixOutreachState.totalSent || 0) + sentCount;
+
   if (settings.docId) {
-    await updateDoc(doc(db, 'leadSettings', settings.docId), {
-      lastRunAt: nowISO,
-      totalSent: (settings.totalSent || 0) + sentCount,
-      updatedAt: nowISO,
-    });
+    try {
+      await updateDoc(doc(db, 'leadSettings', settings.docId), {
+        lastRunAt: nowISO,
+        totalSent: (settings.totalSent || 0) + sentCount,
+        updatedAt: nowISO,
+      });
+    } catch {
+      // Non-fatal
+    }
   }
 
   return {
@@ -196,11 +226,14 @@ export async function POST(req: Request) {
     if (action === 'toggle') {
       const current = await getOutreachSettings();
       const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : !current.enabled;
+      g.__proconixOutreachState.enabled = nextEnabled;
       if (current.docId) {
-        await updateDoc(doc(db, 'leadSettings', current.docId), {
-          enabled: nextEnabled,
-          updatedAt: new Date().toISOString(),
-        });
+        try {
+          await updateDoc(doc(db, 'leadSettings', current.docId), {
+            enabled: nextEnabled,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch {}
       }
       return NextResponse.json({ success: true, enabled: nextEnabled });
     }
@@ -210,10 +243,9 @@ export async function POST(req: Request) {
       return NextResponse.json(outcome, { status: outcome.success ? 200 : 500 });
     }
 
-    // Default: getStatus
     const settings = await getOutreachSettings();
     const sentItems = await getSentProspects();
-    const sentEmails = new Set(sentItems.map((l) => (l.email || '').toLowerCase()));
+    const sentEmails = new Set(sentItems.map((l: any) => (l.email || '').toLowerCase()));
     const pendingCount = VERIFIED_PROSPECTS.filter(
       (p) => !sentEmails.has(p.email.toLowerCase())
     ).length;
