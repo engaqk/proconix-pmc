@@ -45,6 +45,86 @@ export default function AdminDashboard() {
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editResult, setEditResult] = useState({ type: "", message: "" });
 
+  // Automated Prospect Outreach (10/day) state
+  const [outreachStatus, setOutreachStatus] = useState<{
+    enabled: boolean;
+    dailyLimit: number;
+    lastRunAt: string | null;
+    totalSent: number;
+    pendingCount: number;
+    recentSent: any[];
+  } | null>(null);
+  const [isOutreachRunning, setIsOutreachRunning] = useState(false);
+  const [outreachFeedback, setOutreachFeedback] = useState<{ type: string; message: string }>({ type: "", message: "" });
+
+  const fetchOutreachStatus = async () => {
+    try {
+      const res = await fetch('/api/cron/prospect-outreach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: 'admin53', action: 'getStatus' })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) setOutreachStatus(data);
+    } catch (e) {
+      console.error('Failed to fetch outreach status', e);
+    }
+  };
+
+  const handleToggleOutreach = async () => {
+    if (!outreachStatus) return;
+    try {
+      const res = await fetch('/api/cron/prospect-outreach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: 'admin53', action: 'toggle', enabled: !outreachStatus.enabled })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setOutreachStatus({ ...outreachStatus, enabled: data.enabled });
+        setOutreachFeedback({
+          type: 'success',
+          message: data.enabled ? 'Automated Prospect Outreach ENABLED (10 emails/day).' : 'Automated Prospect Outreach DISABLED.'
+        });
+      }
+    } catch (e) {
+      setOutreachFeedback({ type: 'error', message: 'Failed to toggle outreach module.' });
+    }
+  };
+
+  const handleRunOutreachNow = async () => {
+    setIsOutreachRunning(true);
+    setOutreachFeedback({ type: "", message: "" });
+    try {
+      const res = await fetch('/api/cron/prospect-outreach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: 'admin53', action: 'runNow' })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.skipped) {
+          setOutreachFeedback({ type: 'error', message: data.reason || 'Outreach is disabled.' });
+        } else {
+          setOutreachFeedback({ type: 'success', message: `Sent ${data.sentCount} branded prospect emails from info@proconixpmc.com.` });
+        }
+        await fetchOutreachStatus();
+      } else {
+        setOutreachFeedback({ type: 'error', message: data.error || 'Failed to run outreach.' });
+      }
+    } catch (e) {
+      setOutreachFeedback({ type: 'error', message: 'Network error running outreach.' });
+    } finally {
+      setIsOutreachRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isLoggedIn) {
+      fetchOutreachStatus();
+    }
+  }, [isLoggedIn]);
+
   const fetchScheduledBroadcasts = async () => {
     try {
       const res = await fetch('/api/scheduled-broadcasts', {
@@ -433,6 +513,114 @@ export default function AdminDashboard() {
             <div style={{ fontSize: "2.2rem", fontWeight: "bold", color: "#FFFFFF", fontFamily: "'Cormorant Garamond', serif" }}>
               {submissions.length}
             </div>
+          </div>
+        </div>
+
+        {/* Automated Prospect Outreach (10/Day) Panel */}
+        <div style={{ background: "#122647", borderRadius: "8px", boxShadow: "0 8px 24px rgba(0,0,0,0.15)", overflow: "hidden", border: "1px solid rgba(201,168,76,0.25)", marginBottom: "30px" }}>
+          <div style={{ padding: "20px", borderBottom: "1px solid rgba(201,168,76,0.15)", background: "#0B1D35", display: "flex", flexWrap: "wrap", gap: "12px", justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <h3 style={{ margin: 0, color: "#FFFFFF", fontFamily: "'Cormorant Garamond', serif", fontSize: "24px" }}>
+                Automated Daily Prospect Outreach (10/Day)
+              </h3>
+              <p style={{ margin: "4px 0 0", color: "#8EA8C3", fontSize: "13px" }}>
+                Sends branded Executive Briefing invitations via <strong>info@proconixpmc.com</strong> to verified African Real Estate, Hospitality &amp; Industrial sponsors.
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                onClick={handleToggleOutreach}
+                style={{
+                  padding: "10px 18px",
+                  borderRadius: "6px",
+                  border: outreachStatus?.enabled ? "1px solid #22c55e" : "1px solid #ef4444",
+                  background: outreachStatus?.enabled ? "rgba(34,197,94,0.15)" : "rgba(239,68,68,0.15)",
+                  color: outreachStatus?.enabled ? "#4ade80" : "#f87171",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  fontSize: "13px"
+                }}
+              >
+                {outreachStatus?.enabled ? "● Module ENABLED (Click to Disable)" : "○ Module DISABLED (Click to Enable)"}
+              </button>
+              <button
+                onClick={handleRunOutreachNow}
+                disabled={isOutreachRunning || !outreachStatus?.enabled}
+                style={{
+                  padding: "10px 18px",
+                  borderRadius: "6px",
+                  border: "none",
+                  background: outreachStatus?.enabled ? "#C9A84C" : "#475569",
+                  color: "#07142A",
+                  fontWeight: 700,
+                  cursor: outreachStatus?.enabled && !isOutreachRunning ? "pointer" : "not-allowed",
+                  fontSize: "13px",
+                  opacity: isOutreachRunning ? 0.7 : 1
+                }}
+              >
+                {isOutreachRunning ? "Sending Batch..." : "Send 10 Prospects Now"}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ padding: "20px" }}>
+            {outreachFeedback.message && (
+              <div style={{
+                padding: "10px 14px",
+                borderRadius: "6px",
+                marginBottom: "16px",
+                background: outreachFeedback.type === 'success' ? "rgba(34,197,94,0.15)" : "rgba(239,68,68,0.15)",
+                border: outreachFeedback.type === 'success' ? "1px solid #22c55e" : "1px solid #ef4444",
+                color: outreachFeedback.type === 'success' ? "#86efac" : "#fca5a5",
+                fontSize: "13px"
+              }}>
+                {outreachFeedback.message}
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "16px", marginBottom: "20px" }}>
+              <div style={{ background: "#0B1D35", padding: "14px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.06)" }}>
+                <div style={{ fontSize: "11px", color: "#8EA8C3", textTransform: "uppercase", letterSpacing: "1px" }}>Total Sent</div>
+                <div style={{ fontSize: "24px", fontWeight: 700, color: "#C9A84C", marginTop: "4px" }}>{outreachStatus?.totalSent ?? 0}</div>
+              </div>
+              <div style={{ background: "#0B1D35", padding: "14px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.06)" }}>
+                <div style={{ fontSize: "11px", color: "#8EA8C3", textTransform: "uppercase", letterSpacing: "1px" }}>Pending Queue</div>
+                <div style={{ fontSize: "24px", fontWeight: 700, color: "#FFFFFF", marginTop: "4px" }}>{outreachStatus?.pendingCount ?? 0}</div>
+              </div>
+              <div style={{ background: "#0B1D35", padding: "14px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.06)" }}>
+                <div style={{ fontSize: "11px", color: "#8EA8C3", textTransform: "uppercase", letterSpacing: "1px" }}>Last Automated Run</div>
+                <div style={{ fontSize: "13px", fontWeight: 600, color: "#D0DFEE", marginTop: "8px" }}>
+                  {outreachStatus?.lastRunAt ? new Date(outreachStatus.lastRunAt).toLocaleString() : "Not run yet"}
+                </div>
+              </div>
+            </div>
+
+            {outreachStatus?.recentSent && outreachStatus.recentSent.length > 0 && (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: "13px" }}>
+                  <thead>
+                    <tr style={{ borderBottom: "1px solid rgba(201,168,76,0.2)", color: "#8EA8C3" }}>
+                      <th style={{ padding: "8px 10px" }}>Company</th>
+                      <th style={{ padding: "8px 10px" }}>Email</th>
+                      <th style={{ padding: "8px 10px" }}>Sector</th>
+                      <th style={{ padding: "8px 10px" }}>Region</th>
+                      <th style={{ padding: "8px 10px" }}>Sent At</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {outreachStatus.recentSent.map((item: any, idx: number) => (
+                      <tr key={item.id || idx} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)", color: "#E2ECF7" }}>
+                        <td style={{ padding: "8px 10px", fontWeight: 600 }}>{item.company}</td>
+                        <td style={{ padding: "8px 10px", color: "#C9A84C" }}>{item.email}</td>
+                        <td style={{ padding: "8px 10px" }}>{item.sector}</td>
+                        <td style={{ padding: "8px 10px" }}>{item.region}</td>
+                        <td style={{ padding: "8px 10px", color: "#8EA8C3" }}>{item.sentAt ? new Date(item.sentAt).toLocaleString() : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
 
