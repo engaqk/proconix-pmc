@@ -3,15 +3,12 @@ import nodemailer from 'nodemailer';
 import { db } from '../../../../lib/firebase';
 import {
   collection,
-  doc,
-  getDoc,
-  setDoc,
   getDocs,
   addDoc,
   updateDoc,
+  doc,
   query,
   where,
-  orderBy,
   limit,
 } from 'firebase/firestore';
 import {
@@ -23,56 +20,45 @@ import {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const SETTINGS_DOC = () => doc(db, 'outreachSettings', 'global');
-
 async function getOutreachSettings() {
   try {
-    const snap = await getDoc(SETTINGS_DOC());
-    if (snap.exists()) {
-      const data = snap.data();
+    const snap = await getDocs(
+      query(collection(db, 'leadSettings'), where('key', '==', 'outreach_global'), limit(1))
+    );
+    if (!snap.empty) {
+      const d = snap.docs[0];
+      const data = d.data();
       return {
+        docId: d.id,
         enabled: data.enabled !== undefined ? Boolean(data.enabled) : true,
         dailyLimit: data.dailyLimit || 10,
         lastRunAt: data.lastRunAt || null,
         totalSent: data.totalSent || 0,
       };
     }
-    // Initialize enabled by default
     const initial = {
+      key: 'outreach_global',
       enabled: true,
       dailyLimit: 10,
       lastRunAt: null,
       totalSent: 0,
       updatedAt: new Date().toISOString(),
     };
-    await setDoc(SETTINGS_DOC(), initial);
-    return initial;
+    const created = await addDoc(collection(db, 'leadSettings'), initial);
+    return { docId: created.id, ...initial };
   } catch (e) {
     console.error('Error reading outreachSettings:', e);
-    return { enabled: true, dailyLimit: 10, lastRunAt: null, totalSent: 0 };
+    return { docId: null, enabled: true, dailyLimit: 10, lastRunAt: null, totalSent: 0 };
   }
 }
 
-async function seedProspectsIfNeeded() {
-  const queueRef = collection(db, 'prospectOutreachQueue');
-  const existingSnap = await getDocs(queueRef);
-  const existingEmails = new Set(
-    existingSnap.docs.map((d) => (d.data().email || '').toLowerCase())
+async function getSentProspects() {
+  const snap = await getDocs(
+    query(collection(db, 'emailQuotaLogs'), where('type', '==', 'prospect_outreach'))
   );
-
-  let added = 0;
-  for (const p of VERIFIED_PROSPECTS) {
-    if (!existingEmails.has(p.email.toLowerCase())) {
-      await addDoc(queueRef, {
-        ...p,
-        status: 'pending',
-        createdAt: new Date().toISOString(),
-        sentAt: null,
-      });
-      added++;
-    }
-  }
-  return added;
+  return snap.docs
+    .map((d) => ({ id: d.id, ...d.data() } as any))
+    .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
 }
 
 async function executeOutreachBatch() {
@@ -97,21 +83,17 @@ async function executeOutreachBatch() {
     };
   }
 
-  await seedProspectsIfNeeded();
+  const sentLogs = await getSentProspects();
+  const sentEmails = new Set(sentLogs.map((l) => (l.email || '').toLowerCase()));
+  const pending = VERIFIED_PROSPECTS.filter(
+    (p) => !sentEmails.has(p.email.toLowerCase())
+  ).slice(0, settings.dailyLimit || 10);
 
-  const pendingSnap = await getDocs(
-    query(
-      collection(db, 'prospectOutreachQueue'),
-      where('status', '==', 'pending'),
-      limit(settings.dailyLimit || 10)
-    )
-  );
-
-  if (pendingSnap.empty) {
+  if (pending.length === 0) {
     return {
       success: true,
       skipped: false,
-      reason: 'No pending prospects left in queue.',
+      reason: 'All verified prospects in the pool have already been contacted.',
       sentCount: 0,
       results: [],
     };
@@ -131,73 +113,51 @@ async function executeOutreachBatch() {
   const results: Array<{ email: string; company: string; status: string; error?: string }> = [];
   let sentCount = 0;
 
-  for (let i = 0; i < pendingSnap.docs.length; i++) {
-    const docSnap = pendingSnap.docs[i];
-    const data = docSnap.data() as Prospect & { status: string };
-    const subject = buildProspectEmailSubject(data);
-    const html = buildProspectEmailHtml(data);
+  for (let i = 0; i < pending.length; i++) {
+    const prospect: Prospect = pending[i];
+    const subject = buildProspectEmailSubject(prospect);
+    const html = buildProspectEmailHtml(prospect);
 
     try {
       await transporter.sendMail({
         from: `"Talibbhai Khanji | Proconix PMC" <${user}>`,
-        to: data.email,
+        to: prospect.email,
         replyTo: user,
         subject,
         html,
       });
 
       const sentAt = new Date().toISOString();
-      await updateDoc(doc(db, 'prospectOutreachQueue', docSnap.id), {
-        status: 'sent',
-        sentAt,
-        lastSubject: subject,
-      });
-
-      await addDoc(collection(db, 'outreachLogs'), {
-        email: data.email,
-        company: data.company,
-        sector: data.sector,
-        region: data.region,
+      await addDoc(collection(db, 'emailQuotaLogs'), {
+        type: 'prospect_outreach',
+        count: 1,
+        email: prospect.email,
+        company: prospect.company,
+        sector: prospect.sector,
+        region: prospect.region,
         subject,
         status: 'sent',
         sentAt,
       });
 
       sentCount++;
-      results.push({ email: data.email, company: data.company, status: 'sent' });
+      results.push({ email: prospect.email, company: prospect.company, status: 'sent' });
     } catch (err: any) {
       const errMsg = err?.message || 'Unknown SMTP error';
-      await updateDoc(doc(db, 'prospectOutreachQueue', docSnap.id), {
-        status: 'failed',
-        error: errMsg,
-        attemptedAt: new Date().toISOString(),
-      });
-      results.push({ email: data.email, company: data.company, status: 'failed', error: errMsg });
+      results.push({ email: prospect.email, company: prospect.company, status: 'failed', error: errMsg });
     }
 
-    if (i < pendingSnap.docs.length - 1) {
+    if (i < pending.length - 1) {
       await sleep(1000);
     }
   }
 
   const nowISO = new Date().toISOString();
-  await setDoc(
-    SETTINGS_DOC(),
-    {
-      enabled: settings.enabled,
-      dailyLimit: settings.dailyLimit || 10,
+  if (settings.docId) {
+    await updateDoc(doc(db, 'leadSettings', settings.docId), {
       lastRunAt: nowISO,
       totalSent: (settings.totalSent || 0) + sentCount,
       updatedAt: nowISO,
-    },
-    { merge: true }
-  );
-
-  if (sentCount > 0) {
-    await addDoc(collection(db, 'emailQuotaLogs'), {
-      count: sentCount,
-      subject: 'Automated Daily Prospect Outreach (10/day)',
-      sentAt: nowISO,
     });
   }
 
@@ -236,17 +196,12 @@ export async function POST(req: Request) {
     if (action === 'toggle') {
       const current = await getOutreachSettings();
       const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : !current.enabled;
-      await setDoc(
-        SETTINGS_DOC(),
-        {
+      if (current.docId) {
+        await updateDoc(doc(db, 'leadSettings', current.docId), {
           enabled: nextEnabled,
-          dailyLimit: current.dailyLimit || 10,
-          lastRunAt: current.lastRunAt || null,
-          totalSent: current.totalSent || 0,
           updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
+        });
+      }
       return NextResponse.json({ success: true, enabled: nextEnabled });
     }
 
@@ -256,14 +211,12 @@ export async function POST(req: Request) {
     }
 
     // Default: getStatus
-    await seedProspectsIfNeeded();
     const settings = await getOutreachSettings();
-    const queueSnap = await getDocs(collection(db, 'prospectOutreachQueue'));
-    const queue = queueSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as any[];
-    const pendingCount = queue.filter((q) => q.status === 'pending').length;
-    const sentItems = queue
-      .filter((q) => q.status === 'sent')
-      .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+    const sentItems = await getSentProspects();
+    const sentEmails = new Set(sentItems.map((l) => (l.email || '').toLowerCase()));
+    const pendingCount = VERIFIED_PROSPECTS.filter(
+      (p) => !sentEmails.has(p.email.toLowerCase())
+    ).length;
 
     return NextResponse.json({
       success: true,
